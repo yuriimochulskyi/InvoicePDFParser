@@ -1,17 +1,28 @@
-using System.ClientModel;
+using InvoicePdfParser.Api.Configuration;
 using Microsoft.Extensions.AI;
-using OpenAI;
 
 namespace InvoicePdfParser.Api.Rag;
 
 public static class RagServiceCollectionExtensions
 {
-    /// <summary>Registers the knowledge base over the markdown docs; the chat client comes from the invoice pipeline.</summary>
-    public static IServiceCollection AddKnowledgeBase(this IServiceCollection services, RagOptions options, string contentRootPath)
+    /// <summary>
+    /// Registers the knowledge base over the markdown docs: the embeddings and the store chosen by
+    /// <see cref="RagOptions.Embeddings"/> and <see cref="RagOptions.VectorStore"/>. The chat client
+    /// comes from the invoice pipeline.
+    /// </summary>
+    public static IServiceCollection AddKnowledgeBase(this IServiceCollection services, RagOptions options, AiOptions ai, string contentRootPath)
     {
+        var errors = options.Validate(ai);
+        if (errors.Count > 0)
+            throw new InvalidOperationException("Invalid RAG configuration: " + string.Join(" ", errors));
+
         services.AddSingleton(options);
-        services.AddSingleton(_ => CreateEmbedder(options));
-        services.AddSingleton<IChunkStore, InMemoryChunkStore>();
+        services.AddSingleton(_ => CreateEmbedder(options, ai));
+        services.AddSingleton<IChunkStore>(_ => options.VectorStore switch
+        {
+            RagVectorStore.InMemory => new InMemoryChunkStore(),
+            _ => throw new NotSupportedException($"Rag:VectorStore '{options.VectorStore}' is not implemented yet."),
+        });
         services.AddHostedService(sp => new KnowledgeBaseIndexer(options, contentRootPath,
             sp.GetRequiredService<RagEmbedder>(), sp.GetRequiredService<IChunkStore>(),
             sp.GetRequiredService<ILogger<KnowledgeBaseIndexer>>()));
@@ -19,12 +30,25 @@ public static class RagServiceCollectionExtensions
         return services;
     }
 
-    /// <summary>Ollama speaks the OpenAI embeddings protocol on /v1, like it does for chat.</summary>
-    private static RagEmbedder CreateEmbedder(RagOptions options)
+    public static RagEmbedder CreateEmbedder(RagOptions options, AiOptions ai)
     {
-        var client = new OpenAIClient(new ApiKeyCredential("ollama"),
-            new OpenAIClientOptions { Endpoint = new Uri(options.EmbeddingEndpoint.TrimEnd('/') + "/v1") });
-        return new RagEmbedder(client.GetEmbeddingClient(options.EmbeddingModel).AsIEmbeddingGenerator(), options.EmbeddingModel,
-            documentPrefix: "search_document: ", queryPrefix: "search_query: ");
+        switch (options.Embeddings)
+        {
+            case RagEmbeddings.Ollama:
+                var model = ai.Ollama.EmbeddingModel;
+                var generator = OpenAIClients.Ollama(ai).GetEmbeddingClient(model).AsIEmbeddingGenerator();
+                // nomic-embed-text is trained with task prefixes; without them its scores drop noticeably.
+                return model.StartsWith("nomic-embed", StringComparison.OrdinalIgnoreCase)
+                    ? new RagEmbedder(generator, RagEmbeddings.Ollama, model, "search_document: ", "search_query: ")
+                    : new RagEmbedder(generator, RagEmbeddings.Ollama, model);
+
+            case RagEmbeddings.AzureOpenAI:
+                var deployment = ai.AzureOpenAI.EmbeddingDeployment;
+                return new RagEmbedder(OpenAIClients.AzureOpenAI(ai).GetEmbeddingClient(deployment).AsIEmbeddingGenerator(),
+                    RagEmbeddings.AzureOpenAI, deployment);
+
+            default:
+                throw new InvalidOperationException($"Unknown Rag:Embeddings '{options.Embeddings}'.");
+        }
     }
 }

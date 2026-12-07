@@ -34,8 +34,8 @@ public sealed class KnowledgeBaseIndexer(
             await store.ReplaceAllAsync(pieces.Select((p, i) => new DocumentChunk(p.Source, p.Index, p.Content, vectors[i])).ToList(), stoppingToken);
 
             logger.LogInformation(
-                "Knowledge base indexed: {Files} files, {Chunks} chunks, {Dimensions} dimensions, model {Model}, store {Store}, embedded in {Embedded} ms, total {Elapsed} ms",
-                files.Count, pieces.Count, vectors.Count > 0 ? vectors[0].Length : 0, embedder.Model, store.GetType().Name,
+                "Knowledge base indexed: {Files} files, {Chunks} chunks, {Dimensions} dimensions, embeddings {Provider}/{Model}, store {Store}, embedded in {Embedded} ms, total {Elapsed} ms",
+                files.Count, pieces.Count, vectors.Count > 0 ? vectors[0].Length : 0, embedder.Provider, embedder.Model, store.GetType().Name,
                 embedded, sw.ElapsedMilliseconds);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -43,8 +43,12 @@ public sealed class KnowledgeBaseIndexer(
         }
         catch (ClientResultException ex) when (ex.Status == 404)
         {
-            logger.LogError(ex, "Embedding model {Model} was not found. For Ollama run: ollama pull {Model}. POST /api/ask will answer 503",
-                embedder.Model, embedder.Model);
+            if (embedder.Provider == RagEmbeddings.Ollama)
+                logger.LogError(ex, "Embedding model {Model} is not in Ollama. Run: ollama pull {Model}. POST /api/ask will answer 503",
+                    embedder.Model, embedder.Model);
+            else
+                logger.LogError(ex, "Embedding deployment {Model} was not found on the Azure resource (Ai:AzureOpenAI:EmbeddingDeployment). POST /api/ask will answer 503",
+                    embedder.Model);
         }
         catch (Exception ex)
         {

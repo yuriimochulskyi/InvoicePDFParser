@@ -23,6 +23,9 @@ public sealed class AiOptions
     /// <summary>Optional OCR for scanned PDFs. Without it a scan goes to review untouched.</summary>
     public DocumentIntelligenceOptions DocumentIntelligence { get; set; } = new();
 
+    /// <summary>Search service for the knowledge base when Rag:VectorStore is AzureAiSearch.</summary>
+    public AzureAiSearchOptions AzureAiSearch { get; set; } = new();
+
     /// <summary>Generation settings of the selected provider.</summary>
     public GenerationOptions Generation => Provider == AiProvider.AzureOpenAI ? AzureOpenAI : Ollama;
 
@@ -82,6 +85,9 @@ public sealed class AiOptions
         public string Endpoint { get; set; } = "http://localhost:11434";
         public string Model { get; set; } = "qwen3:8b";
 
+        /// <summary>Embedding model for the knowledge base when Rag:Embeddings is Ollama.</summary>
+        public string EmbeddingModel { get; set; } = "nomic-embed-text";
+
         public OllamaOptions()
         {
             Temperature = 0;
@@ -95,6 +101,9 @@ public sealed class AiOptions
         public string Endpoint { get; set; } = "";
         public string Deployment { get; set; } = "gpt-4.1-mini";
         public string ApiKey { get; set; } = "";
+
+        /// <summary>Embedding deployment for the knowledge base when Rag:Embeddings is AzureOpenAI.</summary>
+        public string EmbeddingDeployment { get; set; } = "text-embedding-3-small";
     }
 
     public sealed class DocumentIntelligenceOptions
@@ -103,5 +112,15 @@ public sealed class AiOptions
         public string ApiKey { get; set; } = "";
 
         public bool IsConfigured => !string.IsNullOrWhiteSpace(Endpoint) && !string.IsNullOrWhiteSpace(ApiKey);
+    }
+
+    public sealed class AzureAiSearchOptions
+    {
+        public string Endpoint { get; set; } = "";
+
+        /// <summary>An admin key: the index is created on startup. Queries alone would need only a query key.</summary>
+        public string ApiKey { get; set; } = "";
+
+        public string IndexName { get; set; } = "repo-docs";
     }
 }

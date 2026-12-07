@@ -8,10 +8,13 @@ namespace InvoicePdfParser.Api.Rag;
 /// "search_query: "); others take the text as is, so the prefixes are per model.
 /// </summary>
 public sealed class RagEmbedder(
-    IEmbeddingGenerator<string, Embedding<float>> generator, string model, string documentPrefix = "", string queryPrefix = "")
+    IEmbeddingGenerator<string, Embedding<float>> generator, RagEmbeddings provider, string model,
+    string documentPrefix = "", string queryPrefix = "")
 {
     /// <summary>Inputs per request; well under the provider limits, and a failed batch is cheap to retry.</summary>
     private const int BatchSize = 64;
+
+    public RagEmbeddings Provider { get; } = provider;
 
     public string Model { get; } = model;
 
