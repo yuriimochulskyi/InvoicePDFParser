@@ -24,7 +24,7 @@ public sealed class KnowledgeBaseIndexer(
             {
                 var source = Path.GetRelativePath(root, path).Replace('\\', '/');
                 var text = await File.ReadAllTextAsync(path, stoppingToken);
-                var chunks = MarkdownChunker.Split(text, options.ChunkWords, options.OverlapWords);
+                var chunks = MarkdownChunker.Split(MarkdownChunker.RemoveSkippedRegions(text), options.ChunkWords, options.OverlapWords);
                 for (var i = 0; i < chunks.Count; i++)
                     pieces.Add((source, i, chunks[i]));
             }

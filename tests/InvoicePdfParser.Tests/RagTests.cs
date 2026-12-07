@@ -29,6 +29,22 @@ public sealed class RagTests
     }
 
     [Fact]
+    public void Skipped_regions_are_removed_before_chunking()
+    {
+        const string text = "Intro.\n<!-- rag:skip -->\n| What is the weather? | I don't know |\n<!-- /rag:skip -->\nOutro.";
+
+        Assert.Equal("Intro. Outro.", string.Join(' ', MarkdownChunker.Split(MarkdownChunker.RemoveSkippedRegions(text), 300, 50)));
+    }
+
+    [Fact]
+    public void Several_skipped_regions_and_an_unclosed_marker_are_handled()
+    {
+        const string text = "a <!--rag:skip--> b <!-- /rag:skip --> c <!-- RAG:SKIP --> d <!-- /rag:skip --> e <!-- rag:skip --> f";
+
+        Assert.Equal("a c e", string.Join(' ', MarkdownChunker.Split(MarkdownChunker.RemoveSkippedRegions(text), 300, 50)));
+    }
+
+    [Fact]
     public void Cosine_is_one_for_parallel_and_zero_for_orthogonal_vectors()
     {
         Assert.Equal(1.0, InMemoryChunkStore.Cosine([1, 2, 3], [2, 4, 6]), precision: 9);
