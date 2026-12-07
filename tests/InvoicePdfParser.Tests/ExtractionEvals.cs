@@ -47,7 +47,7 @@ public class ExtractionEvals
     public async Task Extraction_MeetsFieldAccuracyAndDecisionSafety_ForEveryModel()
     {
         var ct = TestContext.Current.CancellationToken;
-        var baseOptions = LoadAiOptions();
+        var baseOptions = TestConfiguration.LoadAiOptions();
         var config = EvalModelsConfig.Load();
         Assert.NotEmpty(config.Models);
 
@@ -212,17 +212,6 @@ public class ExtractionEvals
             return git!.StandardOutput.ReadToEnd().Trim();
         }
         catch (Exception) { return "unknown"; }
-    }
-
-    private static AiOptions LoadAiOptions()
-    {
-        var apiDir = Path.Combine(Samples.RepoRoot, "src", "InvoicePdfParser.Api");
-        var config = new ConfigurationBuilder()
-            .AddJsonFile(Path.Combine(apiDir, "appsettings.json"))
-            .AddUserSecrets(typeof(AiOptions).Assembly, optional: true)
-            .AddEnvironmentVariables()
-            .Build();
-        return config.GetSection(AiOptions.Section).Get<AiOptions>() ?? new();
     }
 
     /// <summary>Why a model cannot run here (no Ollama, model not pulled, no Azure key), or null to run it.</summary>
