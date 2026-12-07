@@ -1,3 +1,5 @@
+using Azure;
+using Azure.Search.Documents.Indexes;
 using InvoicePdfParser.Api.Configuration;
 using Microsoft.Extensions.AI;
 
@@ -18,10 +20,13 @@ public static class RagServiceCollectionExtensions
 
         services.AddSingleton(options);
         services.AddSingleton(_ => CreateEmbedder(options, ai));
-        services.AddSingleton<IChunkStore>(_ => options.VectorStore switch
+        services.AddSingleton<IChunkStore>(sp => options.VectorStore switch
         {
             RagVectorStore.InMemory => new InMemoryChunkStore(),
-            _ => throw new NotSupportedException($"Rag:VectorStore '{options.VectorStore}' is not implemented yet."),
+            RagVectorStore.AzureAiSearch => new AzureAiSearchChunkStore(
+                new SearchIndexClient(new Uri(ai.AzureAiSearch.Endpoint), new AzureKeyCredential(ai.AzureAiSearch.ApiKey)),
+                ai.AzureAiSearch.IndexName, sp.GetRequiredService<ILogger<AzureAiSearchChunkStore>>()),
+            _ => throw new InvalidOperationException($"Unknown Rag:VectorStore '{options.VectorStore}'."),
         });
         services.AddHostedService(sp => new KnowledgeBaseIndexer(options, contentRootPath,
             sp.GetRequiredService<RagEmbedder>(), sp.GetRequiredService<IChunkStore>(),

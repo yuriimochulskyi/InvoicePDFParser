@@ -1,4 +1,5 @@
 using System.ClientModel;
+using Azure;
 using InvoicePdfParser.Api.Rag;
 using Microsoft.AspNetCore.Mvc;
 
@@ -29,7 +30,7 @@ public sealed class AskController(AskService ask, IChunkStore store) : Controlle
         {
             return await ask.AskAsync(request.Question.Trim(), ct);
         }
-        catch (Exception ex) when (ex is HttpRequestException or ClientResultException)
+        catch (Exception ex) when (ex is HttpRequestException or ClientResultException or RequestFailedException)
         {
             return Problem(ex.Message, statusCode: StatusCodes.Status503ServiceUnavailable, title: "Model provider unavailable");
         }
