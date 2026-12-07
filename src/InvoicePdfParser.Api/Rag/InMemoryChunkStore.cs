@@ -1,27 +1,31 @@
 namespace InvoicePdfParser.Api.Rag;
 
 /// <summary>In-memory vector store: a list of chunks and a brute-force cosine search. Rebuilt on every start.</summary>
-public sealed class VectorIndex
+public sealed class InMemoryChunkStore : IChunkStore
 {
     private volatile IReadOnlyList<DocumentChunk> _chunks = [];
+    private volatile bool _ready;
 
-    public bool IsReady { get; private set; }
+    public bool IsReady => _ready;
 
-    public int Count => _chunks.Count;
-
-    public void Load(IReadOnlyList<DocumentChunk> chunks)
+    public Task ReplaceAllAsync(IReadOnlyList<DocumentChunk> chunks, CancellationToken ct)
     {
         _chunks = chunks;
-        IsReady = true;
+        _ready = true;
+        return Task.CompletedTask;
     }
 
-    public IReadOnlyList<(DocumentChunk Chunk, double Score)> Search(float[] query, int topK) =>
-        _chunks.Select(c => (Chunk: c, Score: Cosine(query, c.Embedding)))
-            .OrderByDescending(x => x.Score)
+    public Task<IReadOnlyList<ChunkHit>> SearchAsync(string query, ReadOnlyMemory<float> queryEmbedding, int topK, CancellationToken ct)
+    {
+        IReadOnlyList<ChunkHit> hits = _chunks
+            .Select(c => new ChunkHit(c.Source, c.ChunkIndex, c.Content, Cosine(queryEmbedding.Span, c.Embedding.Span)))
+            .OrderByDescending(h => h.Score)
             .Take(topK)
             .ToList();
+        return Task.FromResult(hits);
+    }
 
-    public static double Cosine(float[] a, float[] b)
+    public static double Cosine(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
     {
         if (a.Length != b.Length)
             throw new ArgumentException($"Vector sizes differ: {a.Length} vs {b.Length}.");

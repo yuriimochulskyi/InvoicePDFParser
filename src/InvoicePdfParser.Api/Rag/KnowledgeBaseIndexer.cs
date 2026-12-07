@@ -1,14 +1,16 @@
+using System.ClientModel;
 using System.Diagnostics;
 
 namespace InvoicePdfParser.Api.Rag;
 
 /// <summary>
-/// Reads every markdown file of the knowledge base at startup, chunks and embeds it,
-/// and fills the <see cref="VectorIndex"/>. Runs in the background so the invoice API
-/// is up even when the embedding model is missing; /ask reports 503 until the index is ready.
+/// Reads every markdown file of the knowledge base at startup, chunks and embeds it, and
+/// replaces the contents of the <see cref="IChunkStore"/>. Runs in the background so the
+/// invoice API is up even when the embedding model is missing; /ask reports 503 until the
+/// store is ready.
 /// </summary>
 public sealed class KnowledgeBaseIndexer(
-    RagOptions options, string contentRootPath, OllamaEmbeddingClient embeddings, VectorIndex index,
+    RagOptions options, string contentRootPath, RagEmbedder embedder, IChunkStore store,
     ILogger<KnowledgeBaseIndexer> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -17,21 +19,32 @@ public sealed class KnowledgeBaseIndexer(
         try
         {
             var files = FindFiles(out var root);
-            var chunks = new List<DocumentChunk>();
+            var pieces = new List<(string Source, int Index, string Content)>();
             foreach (var path in files)
             {
-                var name = Path.GetRelativePath(root, path).Replace('\\', '/');
+                var source = Path.GetRelativePath(root, path).Replace('\\', '/');
                 var text = await File.ReadAllTextAsync(path, stoppingToken);
-                foreach (var piece in MarkdownChunker.Split(text, options.ChunkWords, options.OverlapWords))
-                    chunks.Add(new DocumentChunk(name, piece, await embeddings.EmbedDocumentAsync(piece, stoppingToken)));
+                var chunks = MarkdownChunker.Split(text, options.ChunkWords, options.OverlapWords);
+                for (var i = 0; i < chunks.Count; i++)
+                    pieces.Add((source, i, chunks[i]));
             }
 
-            index.Load(chunks);
-            logger.LogInformation("Knowledge base indexed: {Files} files, {Chunks} chunks, model {Model}, {Elapsed} ms",
-                files.Count, chunks.Count, options.EmbeddingModel, sw.ElapsedMilliseconds);
+            var vectors = await embedder.EmbedDocumentsAsync(pieces.Select(p => p.Content).ToList(), stoppingToken);
+            var embedded = sw.ElapsedMilliseconds;
+            await store.ReplaceAllAsync(pieces.Select((p, i) => new DocumentChunk(p.Source, p.Index, p.Content, vectors[i])).ToList(), stoppingToken);
+
+            logger.LogInformation(
+                "Knowledge base indexed: {Files} files, {Chunks} chunks, {Dimensions} dimensions, model {Model}, store {Store}, embedded in {Embedded} ms, total {Elapsed} ms",
+                files.Count, pieces.Count, vectors.Count > 0 ? vectors[0].Length : 0, embedder.Model, store.GetType().Name,
+                embedded, sw.ElapsedMilliseconds);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
+        }
+        catch (ClientResultException ex) when (ex.Status == 404)
+        {
+            logger.LogError(ex, "Embedding model {Model} was not found. For Ollama run: ollama pull {Model}. POST /api/ask will answer 503",
+                embedder.Model, embedder.Model);
         }
         catch (Exception ex)
         {

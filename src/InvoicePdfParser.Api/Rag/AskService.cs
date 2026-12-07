@@ -6,9 +6,9 @@ using Microsoft.Extensions.AI;
 
 namespace InvoicePdfParser.Api.Rag;
 
-/// <summary>Embed the question, take the nearest chunks, answer only from them. Same chat model as the invoice agent.</summary>
+/// <summary>Embed the question, take the best chunks, answer only from them. Same chat model as the invoice agent.</summary>
 public sealed class AskService(
-    OllamaEmbeddingClient embeddings, VectorIndex index, IChatClient chatClient, AiOptions aiOptions, RagOptions options,
+    RagEmbedder embedder, IChunkStore store, IChatClient chatClient, AiOptions aiOptions, RagOptions options,
     ILogger<AskService> logger)
 {
     private const string Instructions =
@@ -20,11 +20,11 @@ public sealed class AskService(
     public async Task<AskResponse> AskAsync(string question, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        var hits = index.Search(await embeddings.EmbedQueryAsync(question, ct), options.TopK);
+        var hits = await store.SearchAsync(question, await embedder.EmbedQueryAsync(question, ct), options.TopK, ct);
 
         var context = new StringBuilder();
-        foreach (var (chunk, _) in hits)
-            context.Append("[source: ").Append(chunk.File).Append("]\n").Append(chunk.Text).Append("\n\n");
+        foreach (var hit in hits)
+            context.Append("[source: ").Append(hit.Source).Append("]\n").Append(hit.Content).Append("\n\n");
 
         var response = await chatClient.GetResponseAsync(
             [
@@ -45,8 +45,8 @@ public sealed class AskService(
 
         return new AskResponse(
             response.Text.Trim(),
-            hits.Select(h => h.Chunk.File).Distinct().ToList(),
-            hits.Select(h => new ChunkUsed(h.Chunk.File, Math.Round(h.Score, 3), Excerpt(h.Chunk.Text))).ToList());
+            hits.Select(h => h.Source).Distinct().ToList(),
+            hits.Select(h => new ChunkUsed(h.Source, Math.Round(h.Score, 3), Excerpt(h.Content))).ToList());
     }
 
     private static string Excerpt(string text) =>

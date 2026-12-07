@@ -31,25 +31,27 @@ public sealed class RagTests
     [Fact]
     public void Cosine_is_one_for_parallel_and_zero_for_orthogonal_vectors()
     {
-        Assert.Equal(1.0, VectorIndex.Cosine([1, 2, 3], [2, 4, 6]), precision: 9);
-        Assert.Equal(0.0, VectorIndex.Cosine([1, 0], [0, 1]), precision: 9);
-        Assert.Equal(-1.0, VectorIndex.Cosine([1, 0], [-1, 0]), precision: 9);
+        Assert.Equal(1.0, InMemoryChunkStore.Cosine([1, 2, 3], [2, 4, 6]), precision: 9);
+        Assert.Equal(0.0, InMemoryChunkStore.Cosine([1, 0], [0, 1]), precision: 9);
+        Assert.Equal(-1.0, InMemoryChunkStore.Cosine([1, 0], [-1, 0]), precision: 9);
     }
 
     [Fact]
-    public void Search_ranks_by_similarity_and_honours_top_k()
+    public async Task In_memory_search_ranks_by_similarity_and_honours_top_k()
     {
-        var index = new VectorIndex();
-        index.Load(
+        var store = new InMemoryChunkStore();
+        Assert.False(store.IsReady);
+        await store.ReplaceAllAsync(
         [
-            new DocumentChunk("a.md", "far", [0, 1]),
-            new DocumentChunk("b.md", "near", [1, 0.1f]),
-            new DocumentChunk("c.md", "exact", [1, 0]),
-        ]);
+            new DocumentChunk("a.md", 0, "far", new float[] { 0, 1 }),
+            new DocumentChunk("b.md", 0, "near", new float[] { 1, 0.1f }),
+            new DocumentChunk("c.md", 0, "exact", new float[] { 1, 0 }),
+        ], CancellationToken.None);
 
-        var hits = index.Search([1, 0], topK: 2);
+        var hits = await store.SearchAsync("question", new float[] { 1, 0 }, topK: 2, CancellationToken.None);
 
-        Assert.Equal(["c.md", "b.md"], hits.Select(h => h.Chunk.File));
+        Assert.True(store.IsReady);
+        Assert.Equal(["c.md", "b.md"], hits.Select(h => h.Source));
         Assert.True(hits[0].Score > hits[1].Score);
     }
 }

@@ -6,7 +6,7 @@ namespace InvoicePdfParser.Api.Controllers;
 
 [ApiController]
 [Route("api/ask")]
-public sealed class AskController(AskService ask, VectorIndex index) : ControllerBase
+public sealed class AskController(AskService ask, IChunkStore store) : ControllerBase
 {
     private const int MaxQuestionChars = 1000;
 
@@ -22,7 +22,7 @@ public sealed class AskController(AskService ask, VectorIndex index) : Controlle
             return Problem("'question' must not be empty.", statusCode: StatusCodes.Status400BadRequest, title: "Invalid question");
         if (request.Question.Length > MaxQuestionChars)
             return Problem($"'question' is longer than {MaxQuestionChars} characters.", statusCode: StatusCodes.Status400BadRequest, title: "Invalid question");
-        if (!index.IsReady || index.Count == 0)
+        if (!store.IsReady)
             return Problem("The knowledge base is not indexed yet; see the startup log.", statusCode: StatusCodes.Status503ServiceUnavailable, title: "Knowledge base unavailable");
 
         try
