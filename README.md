@@ -42,6 +42,7 @@ Highlights:
 - **Scanned PDFs:** when a PDF has no text layer, Azure AI Document Intelligence recognises it and the same pipeline runs on the recognised text; without OCR configured the scan goes to review before any model call.
 - **One code path for every model:** a local one on Ollama, four OpenAI deployments and a DeepSeek model on Azure, with per-model sampling settings as configuration.
 - **Agent tests without a model:** a scripted `IChatClient` drives the real tool loop, tools and PDF in CI, no GPU needed.
+- **RAG over the project docs:** `/api/ask` retrieves with hybrid search (BM25 + vectors fused by RRF) in Azure AI Search, or an in-memory index locally, and answers with cited sources through the same chat model.
 - **Observability:** provider, model, tokens, latency, tool calls and decision are logged and stored for every run.
 
 ## Architecture
@@ -80,9 +81,9 @@ the production code path.
 | `src/InvoicePdfParser.Api/Pipeline` | `InvoiceProcessingService`: store, preflight, agent, review, persist |
 | `src/InvoicePdfParser.Api/Configuration` | `AiOptions` with startup validation, `AddInvoiceParser()` registration |
 | `src/InvoicePdfParser.Api/Models` | `InvoiceDto` (its `[Description]`s become the JSON schema), the API contract |
-| `src/InvoicePdfParser.Api/Rag` | the RAG module: chunker, Ollama embeddings, in-memory vector index, `/api/ask` service |
+| `src/InvoicePdfParser.Api/Rag` | RAG over the docs: chunker, `RagEmbedder` (Ollama or Azure OpenAI), `IChunkStore` (in memory or Azure AI Search, hybrid), `/api/ask` service |
 | `src/InvoicePdfParser.Api/Data`, `Controllers` | EF Core + SQLite; the HTTP endpoints |
-| `tests/InvoicePdfParser.Tests` | 83 deterministic tests (policy, samples, agent loop, OCR fallback, HTTP, RAG), the live-model eval, `evals.json` |
+| `tests/InvoicePdfParser.Tests` | 104 deterministic tests (policy, samples, agent loop, OCR fallback, HTTP, RAG), the live-model eval, an Azure AI Search integration test, `evals.json` |
 | `samples/invoices` | 9 PDFs, their HTML sources, `*.expected.json` with the expected status |
 | `docs` | the markdown knowledge base the RAG module indexes; `docs/evals` holds committed eval reports |
 
@@ -288,7 +289,7 @@ the list of problems instead of failing the first upload.
 
 ```powershell
 dotnet test                                   # everything; the live eval skips itself without a model
-dotnet test --filter "Category!=Eval"         # what CI runs: 83 deterministic tests, about two seconds
+dotnet test --filter "Category!=Eval"         # what CI runs: 104 deterministic tests, about two seconds
 dotnet test --filter "Category=Eval"          # live models from evals.json; EVAL_MODELS=gpt-5-mini for a subset
 ```
 
@@ -386,67 +387,154 @@ delimited as data; tools are the only side-effect boundary and `SendEmail` would
 evals with adversarial mails gate regressions; RAG over the policy and ticket base supplies grounded context; MCP
 exposes platform tools (CRM, order status) to the agent; idempotency by message id protects against redelivery.
 
-## RAG module
+## RAG with Azure AI Search
 
-A small retrieval-augmented endpoint over this repository's own documentation, built with the same `IChatClient`
-as the invoice agent and no vector framework: `POST /api/ask { "question": "..." }` returns an answer grounded in
-the markdown files, with the source file names and the chunks the answer was built from.
+`POST /api/ask { "question": "..." }` answers questions about this project from its own markdown documentation
+(`docs/*.md` and this README) and cites the files it used. The vector store and the embeddings are switches in
+configuration: an Azure AI Search index with hybrid search and Azure OpenAI embeddings in the cloud, or an in-memory
+index with Ollama embeddings on a laptop. The answer comes from the same `IChatClient` and model as the invoice agent.
 
-How it works, in the order it runs (`src/InvoicePdfParser.Api/Rag`):
+```mermaid
+flowchart LR
+    Q["POST /api/ask<br/>question"] --> Emb["RagEmbedder<br/>IEmbeddingGenerator"]
+    Emb -->|"query vector"| Store{"IChunkStore"}
+    Q -->|"query text"| Store
+    Store -->|"Rag:VectorStore = AzureAiSearch"| Hybrid["one hybrid request<br/>BM25 on content + HNSW on embedding<br/>fused by RRF"]
+    Store -->|"Rag:VectorStore = InMemory"| Cosine["cosine over every chunk<br/>vectors only"]
+    Hybrid --> TopK["top K chunks<br/>with their source file"]
+    Cosine --> TopK
+    TopK --> Prompt["grounded prompt<br/>answer only from the context, cite files"]
+    Prompt --> LLM{{"IChatClient<br/>same model as the invoice agent"}}
+    LLM --> Out["answer, sources, chunksUsed"]
+```
 
-1. **Index at startup.** A `BackgroundService` reads every `*.md` under `Rag:DocsPath` (default `docs/`) plus the
-   root `README.md`, splits each file into windows of 300 words with a 50-word overlap (`MarkdownChunker`), embeds
-   every window with `nomic-embed-text` through Ollama's `POST /api/embeddings`, and keeps `(file, text, float[])`
-   in memory (`VectorIndex`). Nothing is persisted; the index is rebuilt on every start. The log says how many
-   files and chunks were indexed and how long it took.
-2. **Retrieve.** The question is embedded the same way and compared to every chunk by cosine similarity, written
-   by hand in `VectorIndex.Cosine`; the top 3 chunks win.
-3. **Grounded prompt.** The system message is "Answer ONLY from the context below. If the answer is not in the
-   context, say you don't know. Cite the source file names." followed by the three chunks, each prefixed with its
-   `[source: file]`. The chat model and sampling settings are the ones configured in `Ai`, so the answer comes
-   from `qwen3:8b` locally or from the Azure deployment, whichever the invoice agent uses.
-4. **Answer.** `{ answer, sources, chunksUsed: [{ file, score, excerpt }] }`. The question, the three scores,
-   tokens and latency go to Serilog.
+### How it works
 
-Run it:
+**Indexing** runs once at startup in a `BackgroundService`, so the invoice endpoints are up while it works; until
+it finishes `/api/ask` answers `503`. It reads every `*.md` under `Rag:DocsPath` plus the root `README.md`, cuts
+each file into chunks, embeds them in batches and calls `IChunkStore.ReplaceAllAsync`. For Azure AI Search that
+means:
+
+- the index is created if it does not exist: `id` (key), `content` (searchable), `source` (filterable),
+  `chunkIndex` (int) and `embedding` (HNSW, cosine), with the vector size taken from the embedding model;
+- every chunk is written with `MergeOrUpload` under `id = Base64Url(SHA-256("source#chunkIndex"))`, so indexing
+  the same docs again overwrites instead of duplicating;
+- chunks that are no longer produced (a file deleted or shortened) are deleted, so they stop being searchable;
+- an existing index whose vectors have another size is refused with both sizes in the message: vectors of
+  `nomic-embed-text` (768) and `text-embedding-3-small` (1536) cannot share an index.
+
+**Querying** embeds the question, sends the question text and its vector to the store in one call, takes the top
+`Rag:TopK` chunks (default 5) and builds the prompt: "Answer ONLY from the context below. If the answer is not in
+the context, say you don't know. Cite the source file names." followed by the chunks, each with its
+`[source: file]`. The response is `{ answer, sources, chunksUsed: [{ file, score, excerpt }] }`; the question,
+scores, tokens and latency are logged.
+
+**Chunking** is deliberately simple: windows of 300 words with a 50-word overlap, so a sentence cut at a boundary
+is whole in one of the two neighbouring chunks. Regions between `<!-- rag:skip -->` and `<!-- /rag:skip -->` are
+removed first. The demo table below is one: indexed, it was the best match for its own questions and the model
+quoted it instead of the docs. Chunking by headings is the first item in the next steps.
+
+### Why hybrid search
+
+Embeddings match meaning: "how is an invoice sent to a human" finds the review rules without sharing a word with
+them. They are weak at exact tokens: `gpt-4.1-nano` and `gpt-4.1-mini`, or two invoice numbers, embed almost
+identically, while a keyword index tells them apart at once. BM25 is the opposite: exact, but blind to paraphrase. Azure AI Search runs
+both legs on one request and fuses the two rankings by Reciprocal Rank Fusion, which works on ranks, not scores,
+so the two scales never have to be calibrated against each other. The vector leg returns 50 candidates into the
+fusion, more than the final top 5, so a chunk that ranks well in both lists can win without being first in either.
+
+One consequence: in hybrid mode `score` is a fused rank score around 0.03 for relevant and off-topic questions
+alike, not a cosine. "I don't know" therefore comes from the prompt, not from a score threshold; a calibrated
+threshold needs the semantic ranker's absolute score (next steps).
+
+### Running it
+
+Locally, with no cloud resources (the defaults in `appsettings.json`):
 
 ```powershell
 ollama pull nomic-embed-text
 cd src/InvoicePdfParser.Api
 dotnet run
 curl -H "Content-Type: application/json" -d "{\"question\": \"How do I switch to Azure OpenAI?\"}" http://localhost:5185/api/ask
-# or use the Swagger UI at http://localhost:5185/swagger
 ```
 
-Until the index is built, or if the embedding model is missing, `/api/ask` answers `503` with a `ProblemDetails`
-body and the startup log says what to pull. The invoice endpoints do not depend on it.
+On Azure you need two resources, plus the Foundry resource the chat model already uses:
 
-Demo questions and what `qwen3:8b` answered on the indexed docs (7 files, 36 chunks, indexed in 17.5 s):
+- **Azure AI Search**, Free tier is enough (50 MB, three indexes, one Free service per subscription); this
+  repository is 39 chunks. Use an admin key: the index is created on startup.
+- **An embedding deployment** in the Foundry resource, `text-embedding-3-small` (1536 dimensions). Embedding the
+  whole repository is about 15,000 tokens.
 
-| Question | Answer (abridged) | Sources | Top score |
+```powershell
+cd src/InvoicePdfParser.Api
+dotnet user-secrets set "Ai:AzureOpenAI:EmbeddingDeployment" "text-embedding-3-small"
+dotnet user-secrets set "Ai:AzureAiSearch:Endpoint" "https://<service>.search.windows.net"
+dotnet user-secrets set "Ai:AzureAiSearch:ApiKey" "<admin-key>"
+dotnet user-secrets set "Ai:AzureAiSearch:IndexName" "repo-docs"
+dotnet user-secrets set "Rag:Embeddings" "AzureOpenAI"
+dotnet user-secrets set "Rag:VectorStore" "AzureAiSearch"
+```
+
+The endpoint and key of the Foundry resource are the ones from [Switching providers](#switching-providers); the
+chat model can stay on Ollama while the embeddings come from Azure, or the other way round. Every setting is listed
+with placeholders in `src/InvoicePdfParser.Api/appsettings.example.json`, which the host never loads. The `Rag`
+settings are validated at startup like the `Ai` ones, including the index name rules.
+
+| Setting | Values | Default |
+|---|---|---|
+| `Rag:VectorStore` | `InMemory`, `AzureAiSearch` | `InMemory` |
+| `Rag:Embeddings` | `Ollama` (`Ai:Ollama:EmbeddingModel`), `AzureOpenAI` (`Ai:AzureOpenAI:EmbeddingDeployment`) | `Ollama` |
+| `Rag:TopK` | 1–20 | 5 |
+| `Rag:ChunkWords`, `Rag:OverlapWords` | words per chunk, overlap | 300, 50 |
+
+The Azure AI Search store has an integration test that creates a throw-away index, checks hybrid ranking,
+idempotent upserts, stale-chunk cleanup and the dimension guard, and deletes the index again. It needs the secrets
+above and runs only on request:
+
+```powershell
+$env:RAG_INTEGRATION = "1"; dotnet test --filter "Category=Integration"
+```
+
+Scanned invoices are a separate path: they are read by Azure AI Document Intelligence before extraction, see
+[Scanned PDFs](#scanned-pdfs). The knowledge base itself is markdown and needs no OCR.
+
+<!-- rag:skip -->
+### Demo questions
+
+Measured on 2026-12-07 over the 41 chunks of this repository. The chat model is `qwen3:8b` on Ollama in every
+column, so only retrieval differs.
+
+| | In memory, `nomic-embed-text` | In memory, `text-embedding-3-small` | Azure AI Search hybrid, `text-embedding-3-small` |
 |---|---|---|---|
-| How does the parser decide an invoice needs review? | the six review rules, from the run error to the amount grounding, citing `docs/validation.md` | validation.md, README.md, roadmap.md | 0.77 |
-| How do I switch to Azure OpenAI? | the four `dotnet user-secrets set` commands; "the agent code does not need to change, only the configuration" | azure-setup.md, README.md | 0.76 |
-| What accuracy do the evals report? | "99.0% on clean samples for gpt-4.1-nano", citing README.md | evals.md, README.md | 0.75 |
-| What is the weather in Lviv? | "I don't know." | (scores fall to 0.47) | 0.47 |
+| Indexing | 3.5 s | 2.0 s | 5.7 s, upsert included |
+| How does the parser decide an invoice needs review? | `validation.md` first; the six review rules | same | same |
+| How do I switch to Azure OpenAI? | `azure-setup.md` first; the `dotnet user-secrets` commands | same | same |
+| What accuracy do the evals report? | "97/97 = 100.0%", one model's row | "99.0% to 100.0%", model by model | "99–100% for all six models" |
+| What is the weather in Lviv? | "I don't know.", best score 0.47 | "I don't know.", best score 0.09 | "I don't know.", best score 0.033 (RRF) |
+| Exact tokens: the cost of `gpt-4.1-nano`, the default of `Ai:MaxDocumentChars`, what `DocumentPreflight` checks | not run | $0.61, 14000, the two preflight checks | same answers, same top files |
 
-The third answer is correct but incomplete: the results table sits at the end of `docs/evals.md`, so the chunk that
-contains it ranked below the file's introduction and two README chunks. That is the retrieval, not the model, and
-it is the first item below.
+What this shows, and what it does not. The embedding model matters more than the store here:
+`text-embedding-3-small` separates an off-topic question far more clearly (0.09 against 0.47) and brings the whole
+results table into the top 5. Hybrid search changes nothing measurable on this corpus: with 41 chunks and 5 of them
+in the context, every question, the exact-token ones included, already lands on the right file with vectors alone.
+Its advantage is expected where thousands of documents differ only in numbers and identifiers, such as invoices;
+this repository does not prove that yet, and retrieval evals are how it would.
+<!-- /rag:skip -->
 
-What I would improve, in order:
+### Next steps
 
-- **Chunking by headings** instead of fixed windows, so a table stays with the section that introduces it, and a
-  chunk carries its heading path as context.
-- **Hybrid search:** BM25 over the same chunks next to the vectors, fused by reciprocal rank. Exact tokens such as
-  `Ai:Provider` or `gpt-4.1-nano` are where pure embeddings are weakest.
-- **Reranking** of the top 20 with a cross-encoder before picking the 3 that go to the model, and a minimum
-  similarity below which the endpoint says "I don't know" without calling the model at all.
-- **Retrieval evals:** a set of question → expected-source pairs scored for recall@k, the same way `evals.json`
-  gates the extraction, so a change of chunker or embedding model is measured, not eyeballed.
-- **Scale:** `Microsoft.Extensions.VectorData` as the store abstraction, with pgvector or Azure AI Search behind
-  it, and `IEmbeddingGenerator` in place of the hand-written Ollama client, so the index survives restarts and
-  the knowledge base can be larger than one repository.
+- **Keys out of the app:** a query key for `/api/ask`, the admin key only for the indexing job, then Managed
+  Identity with `DefaultAzureCredential` and the RBAC roles *Search Index Data Reader* for the API and
+  *Search Index Data Contributor* for indexing, so no key exists at all.
+- **Semantic ranker** on top of the hybrid results: a cross-encoder that rescores the fused top 50. Its score is
+  absolute (0–4), so it can carry a calibrated "I don't know" threshold that RRF cannot.
+- **Retrieval evals:** question → expected-source pairs scored for recall@5 and MRR, gated in the same way
+  `evals.json` gates extraction, so a change of chunker, embedding model or `TopK` is measured, not eyeballed.
+- **Chunking by headings:** a chunk per section with its heading path, so a table stays with the text that
+  introduces it.
+- **Async ingestion:** documents change in a repository or a blob container; an event goes to Service Bus, an
+  Azure Function chunks, embeds and upserts only the changed files (content hash per chunk), and the API stops
+  indexing on startup. The `IChunkStore` and `RagEmbedder` classes move to that function unchanged.
 
 ## Roadmap
 

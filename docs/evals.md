@@ -2,7 +2,7 @@
 
 The eval is an xUnit test, `ExtractionEvals` in `tests/InvoicePdfParser.Tests`, tagged
 `[Trait("Category", "Eval")]`. It needs live models, so CI runs `dotnet test --filter "Category!=Eval"` and
-the eval is run by hand. The 83 deterministic tests (review policy, sample integrity, the agent loop driven
+the eval is run by hand. The 104 deterministic tests (review policy, sample integrity, the agent loop driven
 by a scripted `IChatClient`, OCR layout, API tests through `WebApplicationFactory`, RAG chunking and search) run
 everywhere.
 

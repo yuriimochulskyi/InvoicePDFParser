@@ -17,7 +17,8 @@ The solution `InvoicePdfParser.sln` has two projects. `src/InvoicePdfParser.Api`
 - `Configuration` — `AiOptions` (provider, per-model sampling, OCR, limits) and DI registration.
 - `Controllers`, `Models`, `Data` — the HTTP surface (`POST /api/invoices`, `GET /api/invoices/{id}`),
   DTOs and the EF Core + SQLite `InvoiceRecord`.
-- `Rag` — a small retrieval module over the markdown docs of this repository, exposed as `POST /api/ask`.
+- `Rag` — retrieval over the markdown docs of this repository, exposed as `POST /api/ask`: `RagEmbedder`
+  (Ollama or Azure OpenAI embeddings) and `IChunkStore` (in memory, or Azure AI Search with hybrid search).
 
 ## The agent loop
 
